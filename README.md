@@ -244,7 +244,7 @@ pytest
 # -> 37 passed, 9 skipped
 
 # Full suite against a throwaway database.
-export TEST_DATABASE_URL="postgresql://wikistream:wikistream@localhost:5432/wikistream"
+export TEST_DATABASE_URL="postgresql://wikistream:wikistream@localhost:5433/wikistream"
 pytest
 # -> 46 passed
 
@@ -396,5 +396,5 @@ stalls and exits without committing, so the batch is safely re-read on restart.
 | Schema Registry    | 18081     | Redpanda schema registry (host access)       |
 | HTTP Proxy         | 18082     | Redpanda pandaproxy (host access)            |
 | Admin API          | 9644      | Redpanda admin API                           |
-| Postgres           | 5432      | Application database and Dagster metadata     |
+| Postgres           | 5433      | Application database and Dagster metadata    |
 | Dagster UI         | 3000      | Assets, checks, schedules, and runs          |
