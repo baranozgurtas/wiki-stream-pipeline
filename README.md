@@ -1,4 +1,4 @@
-# wiki-stream-pipeline
+# Real-Time Wikipedia Stream Pipeline
 
 ![Python](https://img.shields.io/badge/Python-3.11-3776AB?style=flat-square&logo=python&logoColor=white)
 ![Redpanda](https://img.shields.io/badge/Redpanda-Kafka%20API-E14226?style=flat-square&logo=apachekafka&logoColor=white)
@@ -182,6 +182,55 @@ make down     # stop, keep data
 make clean    # stop and delete volumes (destroys data)
 ```
 
+## Live run
+
+The screenshots below are from a real run against the live Wikipedia stream.
+
+**Consumer group tracking offsets and lag across the three partitions.** The consumer
+keeps pace with the producer, so lag stays low (single digits per partition) while the
+stream flows in real time.
+
+![Consumer group lag](docs/consumer-lag.png)
+
+**Dagster asset catalog.** The three batch assets materialize from the landed data,
+while `recent_changes` stays external (it is written by the always-on consumer, not by
+Dagster).
+
+![Dagster assets](docs/dagster-assets.png)
+
+**Redpanda cluster overview.**
+
+![Redpanda overview](docs/kafka-overview.png)
+
+**Landed and aggregated data in Postgres.** A representative `domain_activity_1m`
+window, ordered by change count. High-traffic wikis such as `commons.wikimedia.org`
+dominate the volume, which is the domain skew described under Design decisions:
+
+```
+        domain         | change_count | byte_delta_abs_sum
+-----------------------+--------------+--------------------
+ commons.wikimedia.org |         2103 |            2337368
+ commons.wikimedia.org |         1474 |            3082877
+ commons.wikimedia.org |         1380 |            1815159
+ commons.wikimedia.org |          983 |            1751620
+ commons.wikimedia.org |          952 |            1981958
+```
+
+The generated `bot_ratio` column is computed by Postgres from the stored counts, so it
+can never drift from `total_count` and `bot_count`:
+
+```
+        domain         | total_count | bot_count | bot_ratio
+-----------------------+-------------+-----------+-----------
+ commons.wikimedia.org |        2103 |       301 |    0.1431
+ commons.wikimedia.org |        1474 |       179 |    0.1214
+ commons.wikimedia.org |         983 |       353 |    0.3591
+```
+
+Idempotency holds end to end: `SELECT count(*), count(DISTINCT event_id) FROM
+recent_changes` returns equal values, so at-least-once redelivery never produces a
+duplicate row.
+
 ## Running the tests
 
 The pure suite runs offline with no database. The database-touching tests are gated
@@ -273,10 +322,11 @@ idempotently, using a dedup key (`topic:partition:offset` for consumer-stage fai
 a payload hash for producer-stage failures).
 
 Partition by `meta.domain`. Keying by wiki domain gives per-wiki ordering and lets the
-consumer group scale up to the partition count. The known tradeoff is skew: English
-Wikipedia dominates the change volume, so its partition runs hotter than the others.
-This is acceptable here because the sink is idempotent, so cross-partition ordering is
-not required for correctness.
+consumer group scale up to the partition count. The known tradeoff is skew: a few high
+traffic wikis dominate the change volume (in practice `commons.wikimedia.org` and the
+large Wikipedia editions), so their partitions run hotter than the others. This is
+acceptable here because the sink is idempotent, so cross-partition ordering is not
+required for correctness.
 
 DO NOTHING versus DO UPDATE. The landing table uses `ON CONFLICT (event_id) DO NOTHING`
 because events are immutable, so a duplicate is a no-op. The rollup tables use
@@ -303,7 +353,7 @@ hits a permanent error falls back to per-record writes to persist the good rows 
 isolate the poison one. If the database stays down past the retry budget, the consumer
 stalls and exits without committing, so the batch is safely re-read on restart.
 
-## Honest notes and known tradeoffs
+## Engineering tradeoffs
 
 - Three partitions for the scaling story. The stream runs at tens to low hundreds of
   events per second, which a single Python consumer handles comfortably, so one
@@ -321,6 +371,12 @@ stalls and exits without committing, so the batch is safely re-read on restart.
   Flink or Spark on purpose, so every line is defensible and the real streaming
   concepts (consumer groups, offsets, delivery semantics, backpressure) are still
   exercised.
+- Scheduler needs adequate local resources. The Dagster daemon can hit code-server
+  heartbeat timeouts on a memory-constrained Docker setup, which stops the minute
+  schedule from firing. Giving Docker more memory resolves it; regardless, the assets
+  can always be run directly with `dagster asset materialize --select
+  domain_activity_1m,domain_bot_ratio_1m,dead_letter_events -m dagster_pipeline.definitions`,
+  which is how the rollups are verified.
 
 ## Data model
 
