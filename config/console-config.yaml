@@ -1,0 +1,14 @@
+# Redpanda Console configuration. Points at the in-network Redpanda listener
+# and enables Schema Registry + Admin API panels.
+kafka:
+  brokers:
+    - redpanda:9092
+  schemaRegistry:
+    enabled: true
+    urls:
+      - http://redpanda:8081
+redpanda:
+  adminApi:
+    enabled: true
+    urls:
+      - http://redpanda:9644

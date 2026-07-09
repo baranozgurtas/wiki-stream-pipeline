@@ -1,0 +1,7 @@
+# Dagster code location. Loads the (currently empty) Definitions object.
+# Assets, asset checks, and schedules are added in a later component.
+load_from:
+  - python_module:
+      module_name: dagster_pipeline.definitions
+      attribute: defs
+      working_directory: /opt/dagster/app/src

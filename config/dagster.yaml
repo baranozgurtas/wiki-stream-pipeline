@@ -1,0 +1,25 @@
+# Dagster instance configuration.
+# All run/event-log/schedule storage is backed by the 'dagster' Postgres database
+# (no SQLite), so state survives container restarts and is production-like.
+telemetry:
+  enabled: false
+
+storage:
+  postgres:
+    postgres_db:
+      username:
+        env: DAGSTER_PG_USER
+      password:
+        env: DAGSTER_PG_PASSWORD
+      hostname:
+        env: DAGSTER_PG_HOST
+      db_name:
+        env: DAGSTER_PG_DB
+      port: 5432
+
+# Code server load can exceed the default heartbeat window under Docker resource
+# pressure (heavy imports: dagster + pandas + pandera + confluent-kafka). Raise the
+# startup/heartbeat timeouts so the code location stays up.
+code_servers:
+  local_startup_timeout: 180
+  reload_timeout: 180

@@ -1,0 +1,256 @@
+name: wiki-stream-pipeline
+
+services:
+  # ----------------------------------------------------------------------------
+  # Redpanda: Kafka-compatible streaming backbone (single broker, dev-container).
+  # Dual listeners: 'internal' for in-network services (redpanda:9092),
+  # 'external' for host tools (localhost:19092).
+  # ----------------------------------------------------------------------------
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v26.1.11
+    container_name: redpanda
+    command:
+      - redpanda
+      - start
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:19092
+      - --pandaproxy-addr=internal://0.0.0.0:8082,external://0.0.0.0:18082
+      - --advertise-pandaproxy-addr=internal://redpanda:8082,external://localhost:18082
+      - --schema-registry-addr=internal://0.0.0.0:8081,external://0.0.0.0:18081
+      - --rpc-addr=redpanda:33145
+      - --advertise-rpc-addr=redpanda:33145
+      - --mode=dev-container
+      - --smp=1
+    ports:
+      - "19092:19092"   # Kafka API (host access)
+      - "18081:18081"   # Schema Registry (host access)
+      - "18082:18082"   # HTTP Proxy / pandaproxy (host access)
+      - "9644:9644"     # Admin API
+    volumes:
+      - redpanda-data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -qE 'Healthy:.*true'"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+    networks:
+      - pipeline
+
+  # ----------------------------------------------------------------------------
+  # Redpanda Console: web UI for topics, consumer groups, and DLQ inspection.
+  # ----------------------------------------------------------------------------
+  redpanda-console:
+    image: docker.redpanda.com/redpandadata/console:v2.8.16
+    container_name: redpanda-console
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    environment:
+      CONFIG_FILEPATH: /etc/console/config.yaml
+    volumes:
+      - ./config/console-config.yaml:/etc/console/config.yaml:ro
+    ports:
+      - "8080:8080"     # Console web UI
+    networks:
+      - pipeline
+
+  # ----------------------------------------------------------------------------
+  # One-shot topic provisioning: create topics with the intended partition counts
+  # BEFORE the producer starts, instead of relying on broker auto-create (which
+  # would use default partitioning). Exits 0; the producer waits on completion.
+  # ----------------------------------------------------------------------------
+  topic-init:
+    image: docker.redpanda.com/redpandadata/redpanda:v26.1.11
+    container_name: topic-init
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        rpk topic create recent-changes -p 3 -r 1 -X brokers=redpanda:9092 || true
+        rpk topic create recent-changes.dlq -p 1 -r 1 -X brokers=redpanda:9092 || true
+        echo "topics ensured"
+    restart: "no"
+    networks:
+      - pipeline
+
+  # ----------------------------------------------------------------------------
+  # Producer: Wikipedia SSE -> validation gate -> Redpanda (always-on service).
+  # Valid events -> recent-changes; malformed/invalid -> recent-changes.dlq.
+  # ----------------------------------------------------------------------------
+  producer:
+    build:
+      context: .
+      dockerfile: docker/producer.Dockerfile
+    image: wiki-stream-pipeline/producer:latest
+    container_name: producer
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      TOPIC_RECENT_CHANGES: recent-changes
+      TOPIC_DLQ: recent-changes.dlq
+      WIKI_SSE_URL: ${WIKI_SSE_URL:-https://stream.wikimedia.org/v2/stream/recentchange}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      redpanda:
+        condition: service_healthy
+      topic-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    networks:
+      - pipeline
+
+  # ----------------------------------------------------------------------------
+  # Consumer: Redpanda -> Postgres (always-on). Consumer group, manual commit,
+  # idempotent upsert on event_id, consumer-stage DLQ. Needs both the broker and
+  # the database healthy, and the topics provisioned.
+  # ----------------------------------------------------------------------------
+  consumer:
+    build:
+      context: .
+      dockerfile: docker/consumer.Dockerfile
+    image: wiki-stream-pipeline/consumer:latest
+    container_name: consumer
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      TOPIC_RECENT_CHANGES: recent-changes
+      TOPIC_DLQ: recent-changes.dlq
+      CONSUMER_GROUP: recent-changes-consumer
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-wikistream}
+      POSTGRES_USER: ${POSTGRES_USER:-wikistream}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-wikistream}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      redpanda:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      topic-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    networks:
+      - pipeline
+
+  # ----------------------------------------------------------------------------
+  # Postgres: single instance hosting TWO logical databases:
+  #   - wikistream : application landing/aggregate tables (schema added later)
+  #   - dagster    : Dagster run/event/schedule storage (created by init script)
+  # ----------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    container_name: postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-wikistream}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-wikistream}
+      POSTGRES_DB: ${POSTGRES_DB:-wikistream}
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-wikistream} -d ${POSTGRES_DB:-wikistream}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - pipeline
+
+  # ----------------------------------------------------------------------------
+  # Dagster webserver (UI). Batch orchestration only; it does NOT run the
+  # streaming producer/consumer (those are always-on services added later).
+  # ----------------------------------------------------------------------------
+  dagster-webserver:
+    build:
+      context: .
+      dockerfile: docker/dagster.Dockerfile
+    image: wiki-stream-pipeline/dagster:latest
+    container_name: dagster-webserver
+    command:
+      - dagster-webserver
+      - -h
+      - "0.0.0.0"
+      - -p
+      - "3000"
+      - -w
+      - /opt/dagster/app/config/workspace.yaml
+    environment:
+      # Dagster's own run/event/schedule storage.
+      DAGSTER_PG_HOST: postgres
+      DAGSTER_PG_DB: dagster
+      DAGSTER_PG_USER: ${POSTGRES_USER:-wikistream}
+      DAGSTER_PG_PASSWORD: ${POSTGRES_PASSWORD:-wikistream}
+      # Application database + Kafka, used by the batch assets/checks.
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: ${POSTGRES_DB:-wikistream}
+      POSTGRES_USER: ${POSTGRES_USER:-wikistream}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-wikistream}
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      TOPIC_DLQ: recent-changes.dlq
+    ports:
+      - "3000:3000"     # Dagster UI
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+      topic-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:3000/ >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    networks:
+      - pipeline
+
+  # ----------------------------------------------------------------------------
+  # Dagster daemon: runs schedules, sensors, and the run queue. Reuses the
+  # image built by dagster-webserver.
+  # ----------------------------------------------------------------------------
+  dagster-daemon:
+    build:
+      context: .
+      dockerfile: docker/dagster.Dockerfile
+    image: wiki-stream-pipeline/dagster:latest
+    container_name: dagster-daemon
+    command:
+      - dagster-daemon
+      - run
+      - -w
+      - /opt/dagster/app/config/workspace.yaml
+    environment:
+      # Dagster's own run/event/schedule storage.
+      DAGSTER_PG_HOST: postgres
+      DAGSTER_PG_DB: dagster
+      DAGSTER_PG_USER: ${POSTGRES_USER:-wikistream}
+      DAGSTER_PG_PASSWORD: ${POSTGRES_PASSWORD:-wikistream}
+      # Application database + Kafka, used by the batch assets/checks.
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: ${POSTGRES_DB:-wikistream}
+      POSTGRES_USER: ${POSTGRES_USER:-wikistream}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-wikistream}
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      TOPIC_DLQ: recent-changes.dlq
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+      topic-init:
+        condition: service_completed_successfully
+    networks:
+      - pipeline
+
+volumes:
+  redpanda-data:
+  postgres-data:
+
+networks:
+  pipeline:
+    driver: bridge
