@@ -1,0 +1,4 @@
+# Producer dependencies. Includes the shared schema/config layer.
+-r common.txt
+confluent-kafka==2.15.0
+requests==2.32.4

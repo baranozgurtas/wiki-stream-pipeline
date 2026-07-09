@@ -1,0 +1,4 @@
+# Consumer dependencies. Includes the shared schema/config/dlq/logging layer.
+-r common.txt
+confluent-kafka==2.15.0
+psycopg[binary]==3.3.4

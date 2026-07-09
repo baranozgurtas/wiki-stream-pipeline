@@ -1,0 +1,4 @@
+# Shared schema + configuration dependencies. Both the producer and the consumer
+# requirements files include this via `-r common.txt`.
+pydantic==2.13.4
+pydantic-settings==2.14.2

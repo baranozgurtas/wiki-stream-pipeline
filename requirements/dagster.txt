@@ -1,0 +1,12 @@
+# Dagster orchestration layer (webserver + daemon share this image).
+# Pinned for reproducibility; keep dagster and dagster-webserver in lockstep.
+dagster==1.13.12
+dagster-webserver==1.13.12
+dagster-postgres==0.29.12
+# dagster-postgres no longer pulls psycopg2 transitively, so pin it explicitly.
+# psycopg2 is also used by the batch assets to read/write the application database.
+psycopg2-binary==2.9.10
+# Batch-layer dependencies: DLQ topic loader + Pandera data-quality checks.
+confluent-kafka==2.15.0
+pandas==2.2.3
+pandera[pandas]==0.32.1
