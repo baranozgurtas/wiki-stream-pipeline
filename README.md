@@ -13,11 +13,11 @@ Redpanda (Kafka-compatible), lands it idempotently in Postgres, and runs schedul
 data-quality checks and rollups in Dagster. The whole stack comes up with one
 `docker compose up`.
 
-The design target is a strong mid-level data engineer: correctness, reliability, and
-operational maturity done well, without reaching for heavy distributed systems. There
-is deliberately no Flink, Spark, Iceberg, or Trino here. The interesting parts are the
-delivery semantics, the idempotent sink, the two-tier dead-letter queue, the failure
-taxonomy, and the data-quality layer, not the size of the stack.
+The design target is correctness, reliability, and operational maturity, without
+reaching for heavy distributed systems. There is deliberately no Flink, Spark, Iceberg,
+or Trino here. The interesting parts are the delivery semantics, the idempotent sink, the
+two-tier dead-letter queue, the failure taxonomy, and the data-quality layer, not the
+size of the stack.
 
 ## What it does
 
@@ -48,9 +48,9 @@ taxonomy, and the data-quality layer, not the size of the stack.
                               v            v (producer-stage)
                     [ recent-changes ]  [ recent-changes.dlq ]
                        3 partitions        1 partition
-                       key = domain           ^
-                              |               |
-                              v               | (consumer-stage,
+                       key = domain            ^
+                              |                |
+                              v                | (consumer-stage,
                  +-------------------------+   |  after N retries)
                  |        CONSUMER         |   |
                  |  consumer group         |---+
@@ -89,7 +89,7 @@ the producer or consumer.
 |------------------|-------------------------------|------------------------------------------------|
 | Source           | Wikipedia EventStreams (SSE)  | Real, free, no auth, continuous                 |
 | Streaming broker | Redpanda (Kafka API)          | Single lightweight service, Kafka-compatible    |
-| Stream processing| Plain Python (confluent-kafka)| Every line is defensible; no Flink/Spark        |
+| Stream processing| Plain Python (confluent-kafka)| Simple, easy to reason about; no Flink/Spark    |
 | Sink / warehouse | PostgreSQL 16                 | Idempotent upserts, generated columns, JSONB    |
 | Orchestration    | Dagster (asset-based)         | Scheduled batch checks and rollups              |
 | Packaging        | Docker Compose                | One-command multi-service stack                 |
@@ -123,10 +123,10 @@ to a plain `docker compose` command.
 ### Bring up the stack
 
 ```bash
-cp .env.example .env
 make up
 ```
 
+No configuration is needed: every setting has a default in `docker-compose.yml`.
 `make up` builds the images and starts every service. Two things provision
 automatically on first start:
 
@@ -308,8 +308,7 @@ transactional offset tracking: store the Kafka offset in a Postgres table inside
 same transaction as the data write, and seek to that stored offset on startup instead
 of trusting Kafka's offset store. This makes the data write and the offset advance
 atomic. It is deliberately not implemented here, because at-least-once plus an
-idempotent sink already gives effectively-once at rest and keeps the project at a
-mid-level scope that stays fully defensible.
+idempotent sink already gives effectively-once at rest and keeps the design simple.
 
 ## Design decisions
 
@@ -368,7 +367,7 @@ stalls and exits without committing, so the batch is safely re-read on restart.
   redeploy code without restarting the webserver and daemon, is a natural production
   step that is intentionally left out here.
 - confluent-kafka over a stream processor. A plain Python consumer was chosen over
-  Flink or Spark on purpose, so every line is defensible and the real streaming
+  Flink or Spark on purpose, so the logic stays explicit and the real streaming
   concepts (consumer groups, offsets, delivery semantics, backpressure) are still
   exercised.
 - Scheduler needs adequate local resources. The Dagster daemon can hit code-server
